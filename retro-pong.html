@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>RETRO PONG</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;}
+  html,body{height:100%;background:#05070a;overflow:hidden;}
+  body{
+    display:flex;align-items:center;justify-content:center;
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    color:#8ef7c0;
+    -webkit-tap-highlight-color:transparent;
+    touch-action:none;
+  }
+  #wrap{position:relative;width:100vw;height:100vh;}
+  canvas{display:block;width:100%;height:100%;image-rendering:pixelated;}
+  #hint{
+    position:absolute;left:0;right:0;bottom:8px;text-align:center;
+    font-size:11px;letter-spacing:1px;color:#2f6b52;pointer-events:none;
+    user-select:none;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game"></canvas>
+  <div id="hint">ARROWS / W-S / DRAG TO MOVE &nbsp;·&nbsp; R = RESTART</div>
+  <div id="debug" style="display:none">frames:0</div>
+</div>
+<script>
+(() => {
+  "use strict";
+
+  // ---------- constants ----------
+  const W = 900, H = 600;              // logical play area
+  const WIN_SCORE = 7;                 // first to 7 wins the match
+  const PADDLE_W = 14, PADDLE_H = 96;
+  const PADDLE_MARGIN = 34;
+  const BALL_R = 9;
+  const BALL_START_SPEED = 340;        // px per second
+  const BALL_SPEED_MAX = 900;
+  const BALL_SPEED_STEP = 26;          // added on every paddle hit
+  const AI_BASE_SPEED = 300;
+  const AI_SPEED_MAX = 520;
+
+  const COL = {
+    bg: "#05070a",
+    grid: "#10261e",
+    glow: "#8ef7c0",
+    dim: "#2f6b52",
+    ball: "#eafff5",
+    warn: "#ffd166",
+    over: "#ff6b6b"
+  };
+
+  // ---------- canvas ----------
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const wrap = document.getElementById("wrap");
+  const debugEl = document.getElementById("debug");
+
+  let scale = 1, offX = 0, offY = 0;
+
+  function fit() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cw = wrap.clientWidth, ch = wrap.clientHeight;
+    canvas.width = Math.max(1, Math.floor(cw * dpr));
+    canvas.height = Math.max(1, Math.floor(ch * dpr));
+    const s = Math.min(cw / W, ch / H);
+    scale = s;
+    offX = (cw - W * s) / 2;
+    offY = (ch - H * s) / 2;
+    ctx.setTransform(dpr * s, 0, 0, dpr * s, dpr * offX, dpr * offY);
+  }
+  window.addEventListener("resize", fit);
+
+  // ---------- state ----------
+  let state, player, ai, ball, keys, score, best, rally, flash, shakeT, lastT;
+
+  function loadBest() {
+    try { return parseInt(localStorage.getItem("pong_best") || "0", 10) || 0; }
+    catch (e) { return 0; }
+  }
+  function saveBest(v) {
+    try { localStorage.setItem("pong_best", String(v)); } catch (e) {}
+  }
+
+  function resetBall(dir) {
+    const speed = BALL_START_SPEED;
+    const ang = (Math.random() * 0.6 - 0.3); // slight angle
+    ball = {
+      x: W / 2, y: H / 2,
+      vx: Math.cos(ang) * speed * (dir || (Math.random() < 0.5 ? -1 : 1)),
+      vy: Math.sin(ang) * speed,
+      speed: speed
+    };
+    rally = 0;
+  }
+
+  function reset() {
+    player = { x: PADDLE_MARGIN, y: (H - PADDLE_H) / 2, vy: 0, score: 0 };
+    ai = { x: W - PADDLE_MARGIN - PADDLE_W, y: (H - PADDLE_H) / 2, vy: 0, score: 0 };
+    keys = { up: false, down: false };
+    score = 0;
+    best = loadBest();
+    flash = 0;
+    shakeT = 0;
+    state = "ready";        // ready | playing | over
+    resetBall(Math.random() < 0.5 ? -1 : 1);
+    served = false;
+  }
+
+  let served = false;
+
+  function serve() {
+    state = "playing";
+    served = true;
+    resetBall(Math.random() < 0.5 ? -1 : 1);
+  }
+
+  // ---------- update ----------
+  function update(dt) {
+    if (flash > 0) flash = Math.max(0, flash - dt * 3);
+    if (shakeT > 0) shakeT = Math.max(0, shakeT - dt);
+
+    // player paddle
+    let dir = 0;
+    if (keys.up) dir -= 1;
+    if (keys.down) dir += 1;
+    if (touchActive) {
+      const target = touchY - PADDLE_H / 2;
+      player.y += (target - player.y) * Math.min(1, dt * 16);
+    } else {
+      player.y += dir * 620 * dt;
+    }
+    player.y = clamp(player.y, 0, H - PADDLE_H);
+
+    // ai paddle: tracks ball, slower than ball, with reaction error
+    const aiSpeed = Math.min(AI_SPEED_MAX, AI_BASE_SPEED + rally * 16);
+    const centre = ai.y + PADDLE_H / 2;
+    const target = ball.y;
+    if (Math.abs(target - centre) > 6) {
+      ai.y += Math.sign(target - centre) * aiSpeed * dt;
+    }
+    ai.y = clamp(ai.y, 0, H - PADDLE_H);
+
+    if (state !== "playing") return;
+
+    // ball
+    ball.x += ball.vx * dt;
+    ball.y += ball.vy * dt;
+
+    // walls
+    if (ball.y - BALL_R < 0) { ball.y = BALL_R; ball.vy = Math.abs(ball.vy); blip(360); }
+    if (ball.y + BALL_R > H) { ball.y = H - BALL_R; ball.vy = -Math.abs(ball.vy); blip(360); }
+
+    // paddle collisions
+    if (ball.vx < 0 && ball.x - BALL_R < player.x + PADDLE_W && ball.x + BALL_R > player.x &&
+        ball.y + BALL_R > player.y && ball.y - BALL_R < player.y + PADDLE_H) {
+      ball.x = player.x + PADDLE_W + BALL_R;
+      bounce(player, 1);
+    }
+    if (ball.vx > 0 && ball.x + BALL_R > ai.x && ball.x - BALL_R < ai.x + PADDLE_W &&
+        ball.y + BALL_R > ai.y && ball.y - BALL_R < ai.y + PADDLE_H) {
+      ball.x = ai.x - BALL_R;
+      bounce(ai, -1);
+    }
+
+    // scoring
+    if (ball.x + BALL_R < 0) { point(ai, 1); }
+    else if (ball.x - BALL_R > W) { point(player, 1); }
+  }
+
+  function bounce(paddle, dirX) {
+    rally++;
+    ball.speed = Math.min(BALL_SPEED_MAX, ball.speed + BALL_SPEED_STEP);
+    // angle from where it hit the paddle: -1 (top) .. 1 (bottom)
+    const rel = ((ball.y - (paddle.y + PADDLE_H / 2)) / (PADDLE_H / 2));
+    const maxAng = Math.PI / 3;           // 60 degrees
+    const ang = clamp(rel, -1, 1) * maxAng;
+    ball.vx = Math.cos(ang) * ball.speed * dirX;
+    ball.vy = Math.sin(ang) * ball.speed;
+    flash = 1;
+    blip(620 + rally * 12);
+  }
+
+  function point(who, n) {
+    who.score += n;
+    flash = 1;
+    shakeT = 0.25;
+    blip(who === player ? 240 : 180);
+
+    if (who.score >= WIN_SCORE) {
+      state = "over";
+      if (player.score > (best || 0)) { best = player.score; saveBest(best); }
+      return;
+    }
+    resetBall(who === player ? 1 : -1);
+  }
+
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+
+  // ---------- audio (tiny square-wave beeps, no assets) ----------
+  let ac = null;
+  function blip(freq) {
+    try {
+      if (!ac) ac = new (window.AudioContext || window.webkitAudioContext)();
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = "square";
+      o.frequency.value = freq;
+      g.gain.value = 0.03;
+      o.connect(g); g.connect(ac.destination);
+      const t = ac.currentTime;
+      g.gain.setValueAtTime(0.03, t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.06);
+      o.start(t); o.stop(t + 0.07);
+    } catch (e) {}
+  }
+
+  // ---------- draw ----------
+  function draw() {
+    ctx.save();
+    if (shakeT > 0) {
+      const m = shakeT * 12;
+      ctx.translate((Math.random() - 0.5) * m, (Math.random() - 0.5) * m);
+    }
+
+    // background
+    ctx.fillStyle = COL.bg;
+    ctx.fillRect(0, 0, W, H);
+
+    // subtle scanlines
+    ctx.fillStyle = "rgba(142,247,192,0.025)";
+    for (let y = 0; y < H; y += 4) ctx.fillRect(0, y, W, 1);
+
+    // centre dashed net
+    ctx.strokeStyle = COL.grid;
+    ctx.lineWidth = 4;
+    ctx.setLineDash([14, 18]);
+    ctx.beginPath();
+    ctx.moveTo(W / 2, 0);
+    ctx.lineTo(W / 2, H);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // border
+    ctx.strokeStyle = COL.grid;
+    ctx.lineWidth = 4;
+    ctx.strokeRect(2, 2, W - 4, H - 4);
+
+    // scores
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    ctx.font = "700 76px ui-monospace, monospace";
+    ctx.fillStyle = COL.glow;
+    ctx.fillText(String(player.score), W / 2 - 90, 26);
+    ctx.fillText(String(ai.score), W / 2 + 90, 26);
+
+    // small labels
+    ctx.font = "600 13px ui-monospace, monospace";
+    ctx.fillStyle = COL.dim;
+    ctx.fillText("YOU", W / 2 - 90, 112);
+    ctx.fillText("CPU", W / 2 + 90, 112);
+
+    // paddles + ball with glow
+    ctx.shadowColor = COL.glow;
+    ctx.shadowBlur = 18;
+
+    ctx.fillStyle = COL.glow;
+    ctx.fillRect(player.x, player.y, PADDLE_W, PADDLE_H);
+    ctx.fillRect(ai.x, ai.y, PADDLE_W, PADDLE_H);
+
+    ctx.fillStyle = COL.ball;
+    ctx.beginPath();
+    ctx.arc(ball.x, ball.y, BALL_R, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+
+    // hit flash
+    if (flash > 0) {
+      ctx.fillStyle = "rgba(142,247,192," + (flash * 0.10) + ")";
+      ctx.fillRect(0, 0, W, H);
+    }
+
+    // overlays
+    if (state === "ready") {
+      panel();
+      ctx.fillStyle = COL.glow;
+      ctx.font = "700 46px ui-monospace, monospace";
+      ctx.fillText("RETRO PONG", W / 2, H / 2 - 96);
+      ctx.font = "600 18px ui-monospace, monospace";
+      ctx.fillStyle = COL.ball;
+      ctx.fillText("First to " + WIN_SCORE + " points wins the match", W / 2, H / 2 - 34);
+      ctx.fillStyle = COL.dim;
+      ctx.font = "600 16px ui-monospace, monospace";
+      ctx.fillText("UP / DOWN  or  W / S  or  drag", W / 2, H / 2 + 8);
+      ctx.fillStyle = COL.warn;
+      ctx.font = "700 20px ui-monospace, monospace";
+      ctx.fillText("PRESS SPACE  /  TAP  TO SERVE", W / 2, H / 2 + 62);
+    }
+
+    if (state === "over") {
+      panel();
+      const won = player.score > ai.score;
+      ctx.fillStyle = won ? COL.glow : COL.over;
+      ctx.font = "700 50px ui-monospace, monospace";
+      ctx.fillText(won ? "YOU WIN" : "GAME OVER", W / 2, H / 2 - 92);
+      ctx.fillStyle = COL.ball;
+      ctx.font = "700 26px ui-monospace, monospace";
+      ctx.fillText(player.score + "  -  " + ai.score, W / 2, H / 2 - 26);
+      ctx.fillStyle = COL.dim;
+      ctx.font = "600 16px ui-monospace, monospace";
+      ctx.fillText("BEST MATCH SCORE: " + best, W / 2, H / 2 + 18);
+      ctx.fillStyle = COL.warn;
+      ctx.font = "700 20px ui-monospace, monospace";
+      ctx.fillText("PRESS R  /  TAP  TO PLAY AGAIN", W / 2, H / 2 + 72);
+    }
+
+    ctx.restore();
+  }
+
+  function panel() {
+    ctx.fillStyle = "rgba(5,7,10,0.86)";
+    ctx.fillRect(0, H / 2 - 150, W, 300);
+    ctx.strokeStyle = COL.grid;
+    ctx.lineWidth = 3;
+    ctx.strokeRect(0, H / 2 - 150, W, 300);
+  }
+
+  // ---------- input ----------
+  const ARROWS = ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", " ", "Spacebar"];
+
+  window.addEventListener("keydown", (e) => {
+    if (ARROWS.includes(e.key)) e.preventDefault();
+    if (e.key === "ArrowUp" || e.key === "w" || e.key === "W") keys.up = true;
+    if (e.key === "ArrowDown" || e.key === "s" || e.key === "S") keys.down = true;
+    if (e.key === "r" || e.key === "R") { reset(); return; }
+    if (e.key === " " || e.key === "Enter") {
+      if (state === "ready") serve();
+      else if (state === "over") reset();
+    }
+  });
+  window.addEventListener("keyup", (e) => {
+    if (e.key === "ArrowUp" || e.key === "w" || e.key === "W") keys.up = false;
+    if (e.key === "ArrowDown" || e.key === "s" || e.key === "S") keys.down = false;
+  });
+
+  let touchActive = false, touchY = 0;
+
+  function toGameY(clientY) {
+    const r = canvas.getBoundingClientRect();
+    return (clientY - r.top - offY) / scale;
+  }
+
+  function onDown(clientY) {
+    if (state === "ready") { serve(); return; }
+    if (state === "over") { reset(); return; }
+    touchActive = true;
+    touchY = clamp(toGameY(clientY), PADDLE_H / 2, H - PADDLE_H / 2);
+  }
+  function onMove(clientY) {
+    if (!touchActive) return;
+    touchY = clamp(toGameY(clientY), PADDLE_H / 2, H - PADDLE_H / 2);
+  }
+  function onUp() { touchActive = false; }
+
+  wrap.addEventListener("touchstart", (e) => {
+    e.preventDefault();
+    onDown(e.touches[0].clientY);
+  }, { passive: false });
+  wrap.addEventListener("touchmove", (e) => {
+    e.preventDefault();
+    onMove(e.touches[0].clientY);
+  }, { passive: false });
+  wrap.addEventListener("touchend", (e) => { e.preventDefault(); onUp(); }, { passive: false });
+
+  // mouse drag (desktop) — also lets a click serve / restart
+  let mouseDown = false;
+  wrap.addEventListener("mousedown", (e) => { mouseDown = true; onDown(e.clientY); });
+  wrap.addEventListener("mousemove", (e) => { if (mouseDown) onMove(e.clientY); });
+  window.addEventListener("mouseup", () => { mouseDown = false; onUp(); });
+
+  // ---------- loop ----------
+  let frames = 0;
+  function loop(t) {
+    if (lastT == null) lastT = t;
+    let dt = (t - lastT) / 1000;
+    lastT = t;
+    dt = Math.min(dt, 0.05);           // clamp for tab switches / slow frames
+
+    update(dt);
+    draw();
+
+    frames++;
+    if ((frames & 7) === 0) debugEl.textContent = "frames:" + frames;
+
+    requestAnimationFrame(loop);
+  }
+
+  // debug hook for the self-check harness (harmless in play)
+  window.__gameState = () => ({
+    state: state,
+    score: player.score,
+    ai: ai.score,
+    ballX: Math.round(ball.x),
+    ballY: Math.round(ball.y),
+    frames: frames
+  });
+
+  // ---------- boot ----------
+  fit();
+  reset();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
